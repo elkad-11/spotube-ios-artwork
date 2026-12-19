@@ -26,3 +26,8 @@ import org.spotube.spotube.modules.library.local_tracks.media.coverThumbnail
  */
 actual fun encodeLocalCoverThumbnail(bytes: ByteArray): ByteArray? =
     coverThumbnail(bytes, LOCAL_PLAYLIST_COVER_SIZE.toDouble())
+        // A cover the downscaler cannot read must not become no cover at all: fall back to the
+        // original image when it is small enough to have been kept before this change.
+        ?: bytes.takeIf { it.isNotEmpty() && it.size <= MAX_PASSTHROUGH_COVER_BYTES }
+
+private const val MAX_PASSTHROUGH_COVER_BYTES = 512 * 1024

@@ -19,6 +19,7 @@ package org.spotube.spotube.modules.library.local_tracks.media
 
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -66,7 +67,10 @@ data class LocalMediaTrack(
     val artists: List<String>,
     val durationMs: Long,
     val album: String? = null,
-    @Serializable(with = CompactByteArraySerializer::class)
+    /** Content hash of the cover in the cover store; the image itself is not in the index JSON. */
+    val coverKey: String? = null,
+    /** Resolved from [coverKey] when the index is read; never serialized (see `CoverStore`). */
+    @Transient
     val coverBytes: ByteArray? = null,
     /** Filesystem location for browsing and file actions, even if playback uses a MediaStore URI. */
     val browserPath: String? = null,

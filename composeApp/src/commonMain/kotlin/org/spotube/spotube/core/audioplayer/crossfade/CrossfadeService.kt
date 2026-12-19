@@ -37,10 +37,17 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okio.FileSystem
+import okio.Path.Companion.toPath
+import okio.SYSTEM
+import okio.buffer
+import okio.use
 import org.spotube.spotube.core.audioplayer.AudioPlayerInterface
 import org.spotube.spotube.core.audioplayer.MediaItem
 import org.spotube.spotube.core.audioplayer.PlayerState
+import org.spotube.spotube.core.paths.Paths
 import org.spotube.spotube.modules.settings.UserSettingsSource
+import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -137,7 +144,8 @@ class CrossfadeService(
             }
             val fadeStart = plan.handOverAt
             val position = support.mainPosition()
-            val untilPrepare = fadeStart - CROSSFADE_PREPARE_LEAD - position
+            val prepareLead = if (support.canPrepareIncoming) PREPARED_PREPARE_LEAD else CROSSFADE_PREPARE_LEAD
+            val untilPrepare = fadeStart - prepareLead - position
             when {
                 untilPrepare > Duration.ZERO -> delay(untilPrepare.coerceAtMost(IDLE_POLL))
                 position >= fadeStart -> {
@@ -146,9 +154,13 @@ class CrossfadeService(
                 }
                 else -> {
                     val nextItem = audioPlayer.playlistFlow.value.getOrNull(nextIndex)
-                    val faded = if (nextItem != null && support.canPrepareIncoming) {
-                        crossfadePrepared(support, current, nextItem, nextIndex, plan, fade, duration)
+                    // The prepared hand-over is the better one, but it must never cost the listener
+                    // the fade: if it cannot be done, the tail path still mixes the tracks.
+                    val faded = if (nextItem != null && support.canPrepareIncoming &&
+                        crossfadePrepared(support, current, nextItem, nextIndex, plan, fade, duration)) {
+                        true
                     } else {
+                        trace("falling back to the tail hand-over for ${current.title}")
                         crossfade(support, current, plan, fade, duration)
                     }
                     if (!faded) skippedUrl = current.url
@@ -195,11 +207,13 @@ class CrossfadeService(
         fade: Duration,
         duration: Duration): Boolean {
         logPlan(current, plan, fade, duration)
-        val incoming = support.prepareIncoming(next, nextIndex, plan.fadeInFrom) ?: return false
+        val incoming = runCatching { support.prepareIncoming(next, nextIndex, plan.fadeInFrom) }
+            .onFailure { log.w(it) { "Could not prepare ${next.title}" } }
+            .getOrNull() ?: return false
         var promoted = false
         try {
             // Only fade into a player that is actually playing: that is the whole point.
-            val ready = withTimeoutOrNull(TAIL_START_TIMEOUT) {
+            val ready = withTimeoutOrNull(INCOMING_READY_TIMEOUT) {
                 while (!incoming.isReady()) {
                     if (incoming.isFinished()) return@withTimeoutOrNull false
                     delay(FAST_POLL)
@@ -208,6 +222,7 @@ class CrossfadeService(
             } == true
             if (!ready) {
                 log.w { "Next track never started playing, ${current.title} plays out without a crossfade" }
+                trace("incoming never reported playing: ${next.title}")
                 return false
             }
             // Opening a stream plays it on for a moment before it can be parked, so put it back on
@@ -239,9 +254,11 @@ class CrossfadeService(
             val tail = support.promote(incoming)
             if (tail == null) {
                 log.w { "Hand-over to the prepared player failed, ${current.title} plays out without a crossfade" }
+                trace("promote failed: ${next.title}")
                 return false
             }
             promoted = true
+            trace("prepared hand-over into ${next.title} at ${formatPlaybackTime(handOverAt)}")
             val fadeOutFrom = maxOf(plan.fadeOutFrom, handOverAt)
             val fadeOut = (plan.end - fadeOutFrom).coerceAtLeast(MIN_FADE_OUT)
             fadeJob = scope.launch { runFade(support, tail, next, handOverAt, fadeOutFrom, fadeOut, plan.fadeInFrom, fade) }
@@ -552,6 +569,25 @@ class CrossfadeService(
         }
     }
 
+    /**
+     * Appends one line about a transition to `spotube-crossfade.log` in the app's data directory
+     * (the Documents folder on iOS, which the Files app can show). A phone has no log screen, so
+     * this is how a transition can be checked without a debugger.
+     */
+    private fun trace(message: String) {
+        runCatching {
+            val directory = Paths().getApplicationDataDirPath().toPath()
+            val file = directory / CROSSFADE_TRACE_FILE
+            val fileSystem = FileSystem.SYSTEM
+            fileSystem.createDirectories(directory)
+            val size = fileSystem.metadataOrNull(file)?.size ?: 0L
+            if (size > CROSSFADE_TRACE_MAX_BYTES) fileSystem.delete(file)
+            fileSystem.appendingSink(file).buffer().use { sink ->
+                sink.writeUtf8("${Clock.System.now()} $message\n")
+            }
+        }
+    }
+
     /** What the service does: crossfade over [fade] (0 = off), and whether transitions are smart. */
     private data class Mode(val fade: Duration, val smart: Boolean) {
         companion object {
@@ -587,10 +623,18 @@ class CrossfadeService(
         val DISPLAY_STEP = 250.milliseconds
         val FADE_TIMEOUT_SLACK = 30.seconds
         val NEXT_TRACK_TIMEOUT = 10.seconds
+        const val CROSSFADE_TRACE_FILE = "spotube-crossfade.log"
+        const val CROSSFADE_TRACE_MAX_BYTES = 256L * 1024
 
         /** How far from its start a parked incoming track may sit and still count as on it. */
         val PARK_TOLERANCE = 250.milliseconds
         val PARK_TIMEOUT = 3.seconds
+
+        /** How long the prepared player gets to report that it is really playing. */
+        val INCOMING_READY_TIMEOUT = 20.seconds
+
+        /** How long before the planned fade a prepared hand-over starts opening the next stream. */
+        val PREPARED_PREPARE_LEAD = 10.seconds
     }
 }
 

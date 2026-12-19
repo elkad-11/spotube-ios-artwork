@@ -267,24 +267,23 @@ final class VlcPlayerEngine: NSObject, NativePlayerEngine, VLCMediaPlayerDelegat
     // MARK: Internals
 
     private func startPlayback() {
-        // A second engine opened while the app is already playing leaves the session alone: the
-        // category is set once and activating an active session is not free on iOS.
-        if managesSession {
-            if !VlcPlayerEngine.sessionConfigured {
-                do {
-                    try audioSession.setCategory(.playback, mode: .default, options: [])
-                    VlcPlayerEngine.sessionConfigured = true
-                } catch {
-                    listener?.onError(message: "Could not configure audio session: \(error.localizedDescription)")
-                    return
-                }
-            }
+        // Only the engine the user hears may set the category, and only once: doing that on every
+        // play renegotiates the route while audio is already playing. Activation is cheap and a
+        // no-op on an active session, and the silent second engine needs it to start its output.
+        if managesSession && !VlcPlayerEngine.sessionConfigured {
             do {
-                try audioSession.setActive(true)
+                try audioSession.setCategory(.playback, mode: .default, options: [])
+                VlcPlayerEngine.sessionConfigured = true
             } catch {
-                listener?.onError(message: "Could not activate audio session: \(error.localizedDescription)")
+                listener?.onError(message: "Could not configure audio session: \(error.localizedDescription)")
                 return
             }
+        }
+        do {
+            try audioSession.setActive(true)
+        } catch {
+            listener?.onError(message: "Could not activate audio session: \(error.localizedDescription)")
+            return
         }
         applyPlaybackSettings()
         player.play()

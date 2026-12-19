@@ -43,7 +43,7 @@ internal data class LocalTrackTags(
 ) {
     fun toTrack(path: String) = LocalMediaTrack(
         path, title, artists.split(';').map(String::trim).filter(String::isNotBlank),
-        durationMs, album.takeIf(String::isNotBlank), cover
+        durationMs, album.takeIf(String::isNotBlank), coverBytes = cover
     )
 }
 
