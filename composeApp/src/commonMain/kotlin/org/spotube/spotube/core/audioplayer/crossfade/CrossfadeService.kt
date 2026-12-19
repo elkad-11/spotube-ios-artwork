@@ -210,7 +210,15 @@ class CrossfadeService(
                 log.w { "Next track never started playing, ${current.title} plays out without a crossfade" }
                 return false
             }
+            // Opening a stream plays it on for a moment before it can be parked, so put it back on
+            // the sample the plan asked for instead of letting the fade begin a little into the track.
             incoming.pause()
+            if (incoming.position() > plan.fadeInFrom + PARK_TOLERANCE) {
+                incoming.seekTo(plan.fadeInFrom)
+                withTimeoutOrNull(PARK_TIMEOUT) {
+                    while (incoming.position() > plan.fadeInFrom + PARK_TOLERANCE) delay(FAST_POLL)
+                }
+            }
             val handOverAt = plan.handOverAt
             while (true) {
                 if (audioPlayer.currentMediaItemFlow.value?.url != current.url) return true
@@ -579,6 +587,10 @@ class CrossfadeService(
         val DISPLAY_STEP = 250.milliseconds
         val FADE_TIMEOUT_SLACK = 30.seconds
         val NEXT_TRACK_TIMEOUT = 10.seconds
+
+        /** How far from its start a parked incoming track may sit and still count as on it. */
+        val PARK_TOLERANCE = 250.milliseconds
+        val PARK_TIMEOUT = 3.seconds
     }
 }
 

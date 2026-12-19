@@ -111,6 +111,9 @@ interface CrossfadeIncoming {
     /** Parks it until the fade starts, so its position does not run away. */
     suspend fun pause()
 
+    /** Puts it back on [position] while parked: opening a stream plays it on a little before it is parked. */
+    suspend fun seekTo(position: Duration)
+
     suspend fun position(): Duration
 
     /** Gives it up (never after promotion). */

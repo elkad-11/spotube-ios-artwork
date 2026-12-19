@@ -566,21 +566,27 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
 
         override val canPrepareIncoming: Boolean = true
 
-        override suspend fun prepareIncoming(item: MediaItem, index: Int, start: Duration): CrossfadeIncoming? =
-            lock.withLock {
-                if (disposed) return@withLock null
+        override suspend fun prepareIncoming(item: MediaItem, index: Int, start: Duration): CrossfadeIncoming? {
+            // Built outside the player's lock: creating a libVLC player must never wait on, or hold
+            // up, the engine that is playing. Nothing here touches that engine.
+            val prepared = PreparedIncoming(
+                slot = EngineSlot(),
+                item = item,
+                index = index,
+                start = start,
+                trackGain = trackGainSource?.gainFor(item.url) ?: 1f,
+                speed = _playbackSpeed.value)
+            return lock.withLock {
+                if (disposed) {
+                    prepared.release()
+                    return@withLock null
+                }
                 preparedIncoming?.release()
-                val prepared = PreparedIncoming(
-                    slot = EngineSlot(),
-                    item = item,
-                    index = index,
-                    start = start,
-                    trackGain = trackGainSource?.gainFor(item.url) ?: 1f,
-                    speed = _playbackSpeed.value)
                 preparedIncoming = prepared
                 prepared.open()
                 prepared
             }
+        }
 
         override suspend fun promote(incoming: CrossfadeIncoming): CrossfadeTailPlayer? = lock.withLock {
             val prepared = incoming as? PreparedIncoming ?: return@withLock null
@@ -594,21 +600,46 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             _currentMediaItem.tryEmit(prepared.item)
             trackGain = prepared.trackGain
             fadeGain = 0f
-            prepared.slot.clock.running = false
-            prepared.slot.clock.report(prepared.start.inWholeMilliseconds)
-            _position.tryEmit(prepared.start)
+            // The engine's own last report, not the position it was asked to park at.
+            val start = (prepared.slot.clock.now(_playbackSpeed.value) ?: prepared.start.inWholeMilliseconds)
+                .milliseconds
+            _position.tryEmit(start)
             _duration.tryEmit(prepared.item.duration)
             _bufferingPosition.tryEmit(Duration.ZERO)
             engineHasMedia = true
+            prepared.slot.engine.setManagesAudioSession(true)
             prepared.slot.engine.setVolume(engineVolume())
             prepared.slot.engine.play()
             mediaSession.update(
                 prepared.item,
-                prepared.start.inWholeMilliseconds / 1000.0,
+                start.inWholeMilliseconds / 1000.0,
                 prepared.item.duration.inWholeMilliseconds / 1000.0,
                 true)
             outgoing
         }
+    }
+
+    /**
+     * Listener for an engine that is not the one being heard: it keeps that engine's own slot (state
+     * and clock) up to date and reports nothing to the player's flows.
+     */
+    private fun backgroundSlotListener(
+        slot: EngineSlot,
+        onState: (NativePlayerState) -> Unit,
+        onFailure: () -> Unit): NativePlayerListener = object : NativePlayerListener {
+        override fun onState(state: NativePlayerState) {
+            slot.state = state
+            slot.clock.running = state == NativePlayerState.PLAYING
+            onState(state)
+        }
+
+        override fun onTime(positionMs: Long) {
+            if (positionMs >= 0) slot.clock.report(positionMs)
+        }
+
+        override fun onDuration(durationMs: Long) = Unit
+
+        override fun onError(message: String) = onFailure()
     }
 
     /** Tears down an engine that is no longer heard. */
@@ -640,30 +671,21 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         private var released = false
 
         init {
-            slot.engine.setListener(object : NativePlayerListener {
-                override fun onState(state: NativePlayerState) {
-                    slot.state = state
-                    slot.clock.running = state == NativePlayerState.PLAYING
+            slot.engine.setListener(backgroundSlotListener(
+                slot,
+                onState = { state ->
                     when (state) {
                         NativePlayerState.PLAYING -> ready = true
                         NativePlayerState.ENDED -> failed = true
                         else -> Unit
                     }
-                }
-
-                override fun onTime(positionMs: Long) {
-                    if (positionMs >= 0) slot.clock.report(positionMs)
-                }
-
-                override fun onDuration(durationMs: Long) = Unit
-
-                override fun onError(message: String) {
-                    failed = true
-                }
-            })
+                },
+                onFailure = { failed = true }))
         }
 
         fun open() {
+            // Silent and session-free: the engine that is playing keeps the session to itself.
+            slot.engine.setManagesAudioSession(false)
             slot.engine.setVolume(0f)
             slot.engine.setRate(speed)
             appliedEqualizer?.let { curve ->
@@ -685,6 +707,11 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         override suspend fun pause() {
             if (released) return
             slot.engine.pause()
+        }
+
+        override suspend fun seekTo(position: Duration) {
+            if (released) return
+            slot.engine.seekTo(position.inWholeMilliseconds)
         }
 
         override suspend fun position(): Duration = (slot.clock.now(speed) ?: 0L).milliseconds
@@ -710,22 +737,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         private var failed = false
 
         init {
-            slot.engine.setListener(object : NativePlayerListener {
-                override fun onState(state: NativePlayerState) {
-                    slot.state = state
-                    slot.clock.running = state == NativePlayerState.PLAYING
-                }
-
-                override fun onTime(positionMs: Long) {
-                    if (positionMs >= 0) slot.clock.report(positionMs)
-                }
-
-                override fun onDuration(durationMs: Long) = Unit
-
-                override fun onError(message: String) {
-                    failed = true
-                }
-            })
+            slot.engine.setListener(backgroundSlotListener(slot, onState = {}, onFailure = { failed = true }))
         }
 
         override suspend fun start(item: MediaItem, start: Duration) = Unit

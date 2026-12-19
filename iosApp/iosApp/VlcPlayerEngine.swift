@@ -60,6 +60,8 @@ final class VlcPlayerEngine: NSObject, NativePlayerEngine, VLCMediaPlayerDelegat
     private var scopedFolder: URL?
     /// The curve last sent from Kotlin, or nil while the equalizer is off.
     private var equalizerCurve: (preamp: Float, gains: [Float])?
+    /// False for an engine opened as a silent second player: it must not touch the shared session.
+    private var managesSession = true
 
     override init() {
         super.init()
@@ -178,6 +180,10 @@ final class VlcPlayerEngine: NSObject, NativePlayerEngine, VLCMediaPlayerDelegat
         }
     }
 
+    func setManagesAudioSession(manages: Bool) {
+        onMain { self.managesSession = manages }
+    }
+
     func setEqualizer(enabled: Bool, preampDb: Float, bandGainsDb: KotlinFloatArray) {
         var gains: [Float] = []
         for index in 0..<bandGainsDb.size {
@@ -261,20 +267,24 @@ final class VlcPlayerEngine: NSObject, NativePlayerEngine, VLCMediaPlayerDelegat
     // MARK: Internals
 
     private func startPlayback() {
-        if !VlcPlayerEngine.sessionConfigured {
+        // A second engine opened while the app is already playing leaves the session alone: the
+        // category is set once and activating an active session is not free on iOS.
+        if managesSession {
+            if !VlcPlayerEngine.sessionConfigured {
+                do {
+                    try audioSession.setCategory(.playback, mode: .default, options: [])
+                    VlcPlayerEngine.sessionConfigured = true
+                } catch {
+                    listener?.onError(message: "Could not configure audio session: \(error.localizedDescription)")
+                    return
+                }
+            }
             do {
-                try audioSession.setCategory(.playback, mode: .default, options: [])
-                VlcPlayerEngine.sessionConfigured = true
+                try audioSession.setActive(true)
             } catch {
-                listener?.onError(message: "Could not configure audio session: \(error.localizedDescription)")
+                listener?.onError(message: "Could not activate audio session: \(error.localizedDescription)")
                 return
             }
-        }
-        do {
-            try audioSession.setActive(true)
-        } catch {
-            listener?.onError(message: "Could not activate audio session: \(error.localizedDescription)")
-            return
         }
         applyPlaybackSettings()
         player.play()

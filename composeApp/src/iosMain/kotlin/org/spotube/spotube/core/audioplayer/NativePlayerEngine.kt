@@ -51,6 +51,13 @@ interface NativePlayerEngine {
     fun setEqualizer(enabled: Boolean, preampDb: Float, bandGainsDb: FloatArray)
 
     /**
+     * Whether this engine may (re)configure and activate the app's shared audio session when it
+     * starts playing. An engine opened as a silent second player while another one is already
+     * playing must not touch the session: reconfiguring or re-activating it mid-playback is audible.
+     */
+    fun setManagesAudioSession(manages: Boolean)
+
+    /**
      * Releases the native player. The engine must not be used afterwards. Not named `release`:
      * that would export to Objective-C as `-release` and clash with NSObject.
      */
