@@ -145,8 +145,8 @@ fun naturalNextIndex(playlist: List<MediaItem>, current: MediaItem?, loop: LoopS
 fun canCrossfade(duration: Duration, fade: Duration): Boolean =
     fade > Duration.ZERO && duration >= fade * 2 + CROSSFADE_PREPARE_LEAD
 
-/** How long before the fade starts the tail player is opened. */
-val CROSSFADE_PREPARE_LEAD: Duration = 6.seconds
+/** How long before the fade starts the tail player is opened (its stream is buffered by then). */
+val CROSSFADE_PREPARE_LEAD: Duration = 10.seconds
 
 /**
  * How long the tail and the main player overlap on the same audio when the tail takes over: the

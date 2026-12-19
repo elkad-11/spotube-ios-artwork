@@ -336,10 +336,14 @@ class CrossfadeService(
         var tailGain = 1f
         var tailDone = false
         var tailPosition = handOverAt
-        // Right after the jump some players still report the old track's position for a moment;
-        // the new track counts as started once its position is back near 0 (or after a while,
-        // in case the user seeked it straight away).
+        // Where the tail was when the new track really started: its fade-out runs from there, so
+        // holding the outgoing back while the next track opens its stream does not make it jump.
+        var tailFadeFrom = handOverAt
+        // The new track counts as started once it is playing and its own position has moved on.
+        // Right after the jump a player can still report the old track's position for a moment, so
+        // a position past the hand-over does not count.
         var mainStarted = false
+        var tailReleased = false
         val handedOverAt = TimeSource.Monotonic.markNow()
         var stoppedFor = Duration.ZERO
         try {
@@ -356,25 +360,45 @@ class CrossfadeService(
                     } else {
                         stoppedFor = Duration.ZERO
                     }
+                    val mainPosition = support.mainPosition()
+                    if (!mainStarted) {
+                        mainStarted = state == PlayerState.PLAYING &&
+                            mainPosition > fadeInFrom + START_MOVED &&
+                            mainPosition < handOverAt
+                        if (!mainStarted && handedOverAt.elapsedNow() > MAIN_START_GRACE) {
+                            // The new track is taking far too long: fade the outgoing out anyway
+                            // rather than leave two players running.
+                            mainStarted = true
+                        }
+                        if (mainStarted) tailFadeFrom = tailPosition
+                    }
                     if (!tailDone) {
                         when {
                             tail.isFinished() -> tailDone = true
-                            state == PlayerState.PAUSED -> if (tail.isPlaying()) tail.pause()
+                            // Only a pause of the new track counts: a player can report paused for
+                            // a moment while it opens the next stream, and stopping the tail then
+                            // would leave silence.
+                            state == PlayerState.PAUSED && mainStarted -> if (tail.isPlaying()) tail.pause()
                             else -> {
                                 if (!tail.isPlaying()) tail.resume()
                                 tailPosition = tail.position()
-                                val progress = ((tailPosition - fadeOutFrom) / fadeOut).toFloat()
-                                tailGain = crossfadeOutGain(progress)
+                                // Until the new track is heard, the outgoing plays on at full
+                                // volume: fading it out into a stream that is still opening is the
+                                // gap this holds back.
+                                if (mainStarted) {
+                                    val progress = ((tailPosition - tailFadeFrom) / fadeOut).toFloat()
+                                    tailGain = crossfadeOutGain(progress)
+                                    if (progress >= 1f) tailDone = true
+                                }
                                 tail.setGain(tailGain)
-                                if (progress >= 1f) tailDone = true
                             }
                         }
-                        if (tailDone) tail.release()
-                    }
-                    val mainPosition = support.mainPosition()
-                    if (!mainStarted) {
-                        mainStarted = mainPosition < (handOverAt - fade).coerceAtLeast(handOverAt / 2) ||
-                            handedOverAt.elapsedNow() > MAIN_START_GRACE
+                        // The tail engine is torn down only once its fade is over and the new track
+                        // is playing: destroying a second audio output mid-transition is a click.
+                        if (tailDone && mainStarted && !tailReleased) {
+                            tailReleased = true
+                            tail.release()
+                        }
                     }
                     val mainProgress = if (mainStarted) ((mainPosition - fadeInFrom) / fade).toFloat().coerceAtLeast(0f) else 0f
                     val mainGain = crossfadeInGain(mainProgress)
@@ -397,7 +421,13 @@ class CrossfadeService(
         } finally {
             _outgoing.value = null
             withContext(NonCancellable) {
-                if (!tailDone) fadeOutAndRelease(tail, tailGain)
+                // A tail that was never torn down (the fade was cut short, or the new track never
+                // started) ends with a quick fade instead of a click, and is released either way.
+                if (tailDone && mainStarted) {
+                    if (!tailReleased) tail.release()
+                } else {
+                    fadeOutAndRelease(tail, tailGain)
+                }
                 support.setMainFadeGain(1f)
             }
         }
@@ -493,6 +523,9 @@ class CrossfadeService(
         val MAIN_START_GRACE = 5.seconds
         val TAIL_SEEK_AFTER = 750.milliseconds
         val MIN_FADE_OUT = 1.seconds
+
+        /** How far the new track's position must have moved before its fade-in counts as started. */
+        val START_MOVED = 150.milliseconds
 
         /** How often the outgoing track's shown position moves on; like the players' own updates. */
         val DISPLAY_STEP = 250.milliseconds

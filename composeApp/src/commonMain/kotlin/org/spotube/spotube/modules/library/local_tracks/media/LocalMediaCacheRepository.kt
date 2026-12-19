@@ -29,26 +29,59 @@ class LocalMediaCacheRepository(private val database: Database) {
         ignoreUnknownKeys = true
     }
 
+    /** Covers live as files; the index only keeps their keys, so there is no byte budget. */
+    private val covers = CoverStore()
+
     val cacheFlow: Flow<LocalMediaCache> = database.localMediaDataStore.data.map { prefs ->
         prefs[DatabaseKeys.LOCAL_MEDIA_CACHE_STATE_KEY]?.let { raw ->
             runCatching {
                 json.decodeFromString<LocalMediaCache>(raw)
             }.getOrDefault(LocalMediaCache())
         } ?: LocalMediaCache()
-    }
+    }.map { it.withCoversLoaded() }
 
     suspend fun save(cache: LocalMediaCache) {
-        val bounded = boundCacheCovers(cache)
+        val stored = cache.withCoversStored()
         database.localMediaDataStore.edit { prefs ->
-            prefs[DatabaseKeys.LOCAL_MEDIA_CACHE_STATE_KEY] = json.encodeToString(bounded)
+            prefs[DatabaseKeys.LOCAL_MEDIA_CACHE_STATE_KEY] = json.encodeToString(stored)
             prefs[DatabaseKeys.LOCAL_MEDIA_LAST_SCAN_AT_KEY] = cache.indexedAtEpochMs
         }
     }
 
+    /** Writes every cover to the store, keeps its key in the index and drops the bytes. */
+    private fun LocalMediaCache.withCoversStored(): LocalMediaCache {
+        val used = hashSetOf<String>()
+        val storedFolders = folders.map { folder ->
+            folder.copy(tracks = folder.tracks.map { track ->
+                val bytes = track.coverBytes
+                val key = if (bytes != null && bytes.isNotEmpty()) {
+                    covers.put(bytes) ?: track.coverKey
+                } else {
+                    track.coverKey
+                }
+                key?.let(used::add)
+                track.copy(coverKey = key, coverBytes = null)
+            })
+        }
+        covers.retain(used)
+        return copy(folders = storedFolders)
+    }
+
+    /** Reads each track's cover back out of the store, so the rest of the app sees the bytes. */
+    private fun LocalMediaCache.withCoversLoaded(): LocalMediaCache = copy(
+        folders = folders.map { folder ->
+            folder.copy(tracks = folder.tracks.map { track ->
+                val key = track.coverKey
+                if (track.coverBytes != null || key == null) track
+                else track.copy(coverBytes = covers.get(key))
+            })
+        })
+
     companion object {
-        // Covers are stored Base64-encoded (CompactByteArraySerializer), so 4 MB of raw JPEG is
-        // ~5.3 MB in the preferences file: still under DataStore's 8 MB ceiling, but roughly twice
-        // as many tracks keep their artwork as the old 2 MB cap allowed.
+        /**
+         * Kept for the serialization tests: nothing bounds the cover bytes any more, they are files
+         * now (see [CoverStore]).
+         */
         internal const val MAX_PERSISTED_COVER_BYTES = 4L * 1024 * 1024
     }
 }
