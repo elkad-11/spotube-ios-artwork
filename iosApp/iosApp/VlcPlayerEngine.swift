@@ -43,6 +43,11 @@ final class VlcPlayerEngine: NSObject, NativePlayerEngine, VLCMediaPlayerDelegat
     /// deactivate it, or ending a crossfade would cut off the main player.
     private static var liveEngines = 0
 
+    /// Whether the shared session still has the category this app plays with. Setting it on every
+    /// play renegotiates the route while audio is already playing, which a crossfade does twice in
+    /// the same instant (the tail resumes, the main loads the next track), so it is set once.
+    private static var sessionConfigured = false
+
     private let player = VLCMediaPlayer()
     private let audioSession = AVAudioSession.sharedInstance()
     private var listener: NativePlayerListener?
@@ -195,6 +200,7 @@ final class VlcPlayerEngine: NSObject, NativePlayerEngine, VLCMediaPlayerDelegat
             self.releaseFolderAccess()
             VlcPlayerEngine.liveEngines -= 1
             if VlcPlayerEngine.liveEngines <= 0 {
+                VlcPlayerEngine.sessionConfigured = false
                 do {
                     try self.audioSession.setActive(false, options: .notifyOthersOnDeactivation)
                 } catch {
@@ -255,11 +261,14 @@ final class VlcPlayerEngine: NSObject, NativePlayerEngine, VLCMediaPlayerDelegat
     // MARK: Internals
 
     private func startPlayback() {
-        do {
-            try audioSession.setCategory(.playback, mode: .default, options: [])
-        } catch {
-            listener?.onError(message: "Could not configure audio session: \(error.localizedDescription)")
-            return
+        if !VlcPlayerEngine.sessionConfigured {
+            do {
+                try audioSession.setCategory(.playback, mode: .default, options: [])
+                VlcPlayerEngine.sessionConfigured = true
+            } catch {
+                listener?.onError(message: "Could not configure audio session: \(error.localizedDescription)")
+                return
+            }
         }
         do {
             try audioSession.setActive(true)

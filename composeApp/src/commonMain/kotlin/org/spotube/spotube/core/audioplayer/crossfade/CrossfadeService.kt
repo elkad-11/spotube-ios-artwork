@@ -144,7 +144,15 @@ class CrossfadeService(
                     // Already inside the fade window (e.g. a seek near the end): let it end normally.
                     skippedUrl = current.url
                 }
-                else -> if (!crossfade(support, current, plan, fade, duration)) skippedUrl = current.url
+                else -> {
+                    val nextItem = audioPlayer.playlistFlow.value.getOrNull(nextIndex)
+                    val faded = if (nextItem != null && support.canPrepareIncoming) {
+                        crossfadePrepared(support, current, nextItem, nextIndex, plan, fade, duration)
+                    } else {
+                        crossfade(support, current, plan, fade, duration)
+                    }
+                    if (!faded) skippedUrl = current.url
+                }
             }
         }
     }
@@ -169,6 +177,78 @@ class CrossfadeService(
                 smart = hints != null,
                 currentMeasured = hints?.analysis(current.url) != null,
                 nextMeasured = next != null && hints?.analysis(next.url) != null)
+        }
+    }
+
+    /**
+     * The seamless hand-over: the next track is opened in a spare player and kept silent until it
+     * really plays, the outgoing track keeps playing on the player that already has it, and at the
+     * crossing the two swap roles. Nothing has to be seeked into line and the incoming stream is
+     * already buffered, so there is no gap to cover. Returns false when the fade was given up on.
+     */
+    private suspend fun crossfadePrepared(
+        support: CrossfadeSupport,
+        current: MediaItem,
+        next: MediaItem,
+        nextIndex: Int,
+        plan: TransitionPlan,
+        fade: Duration,
+        duration: Duration): Boolean {
+        logPlan(current, plan, fade, duration)
+        val incoming = support.prepareIncoming(next, nextIndex, plan.fadeInFrom) ?: return false
+        var promoted = false
+        try {
+            // Only fade into a player that is actually playing: that is the whole point.
+            val ready = withTimeoutOrNull(TAIL_START_TIMEOUT) {
+                while (!incoming.isReady()) {
+                    if (incoming.isFinished()) return@withTimeoutOrNull false
+                    delay(FAST_POLL)
+                }
+                true
+            } == true
+            if (!ready) {
+                log.w { "Next track never started playing, ${current.title} plays out without a crossfade" }
+                return false
+            }
+            incoming.pause()
+            val handOverAt = plan.handOverAt
+            while (true) {
+                if (audioPlayer.currentMediaItemFlow.value?.url != current.url) return true
+                val position = support.mainPosition()
+                if (position >= handOverAt) break
+                if (position < plan.fadeOutFrom - CROSSFADE_PREPARE_LEAD - SEEK_TOLERANCE) {
+                    log.d { "Seeked back before the crossfade of ${current.title}, preparing again later" }
+                    return true
+                }
+                val remaining = handOverAt - position
+                delay(if (remaining > 1.seconds) (remaining - 500.milliseconds).coerceAtMost(IDLE_POLL) else FAST_POLL)
+            }
+            if (support.mainPosition() > handOverAt + SEEK_TOLERANCE) {
+                log.d { "Seeked past the crossfade of ${current.title}" }
+                return false
+            }
+            _outgoing.value = CrossfadeOutgoing(current, handOverAt, duration)
+            val tail = support.promote(incoming)
+            if (tail == null) {
+                log.w { "Hand-over to the prepared player failed, ${current.title} plays out without a crossfade" }
+                return false
+            }
+            promoted = true
+            val fadeOutFrom = maxOf(plan.fadeOutFrom, handOverAt)
+            val fadeOut = (plan.end - fadeOutFrom).coerceAtLeast(MIN_FADE_OUT)
+            fadeJob = scope.launch { runFade(support, tail, next, handOverAt, fadeOutFrom, fadeOut, plan.fadeInFrom, fade) }
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.w(e) { "Crossfade failed, playing on without it" }
+            return false
+        } finally {
+            if (!promoted) {
+                _outgoing.value = null
+                runCatching { incoming.release() }
+                withContext(NonCancellable) { support.setMainFadeGain(1f) }
+            }
         }
     }
 
@@ -369,7 +449,8 @@ class CrossfadeService(
                                 if (progress >= 1f) tailDone = true
                             }
                         }
-                        if (tailDone) tail.release()
+                        // The engine stays alive until the fade is over: tearing a second audio
+                        // output down mid-fade is an audible interruption on iOS.
                     }
                     val mainPosition = support.mainPosition()
                     if (!mainStarted) {
@@ -397,7 +478,7 @@ class CrossfadeService(
         } finally {
             _outgoing.value = null
             withContext(NonCancellable) {
-                if (!tailDone) fadeOutAndRelease(tail, tailGain)
+                if (tailDone) tail.release() else fadeOutAndRelease(tail, tailGain)
                 support.setMainFadeGain(1f)
             }
         }

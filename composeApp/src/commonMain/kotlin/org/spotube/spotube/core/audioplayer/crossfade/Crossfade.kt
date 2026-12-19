@@ -56,6 +56,27 @@ interface CrossfadeSupport {
     val handOverLead: Duration get() = Duration.ZERO
 
     /**
+     * Whether the player can hold the next track open, silent and buffered in a second player before
+     * the fade ([prepareIncoming]). When it can, the service fades into that player instead of
+     * parking a tail on the outgoing track: nothing has to be seeked into line, and the incoming
+     * stream is already playing when the fade starts.
+     */
+    val canPrepareIncoming: Boolean get() = false
+
+    /**
+     * Opens [item] (playlist index [index]) in a spare player, silent, starting at [start], and
+     * returns it. Null when a second player cannot be kept. The caller releases it.
+     */
+    suspend fun prepareIncoming(item: MediaItem, index: Int, start: Duration): CrossfadeIncoming? = null
+
+    /**
+     * Makes the prepared [incoming] the player that is heard, and returns the player that was heard
+     * until now, which keeps playing the outgoing track for the service to fade out. Null when the
+     * hand-over could not be made.
+     */
+    suspend fun promote(incoming: CrossfadeIncoming): CrossfadeTailPlayer? = null
+
+    /**
      * Runs the hand-over to the parked [tail] (at [at] of a track ending at [end]) for players whose
      * gain can't follow live calls, i.e. Android: it's applied to decoded audio that is queued ahead
      * of what's heard, and the output volume isn't honoured on every device. Such a player lines the
@@ -74,6 +95,26 @@ interface CrossfadeSupport {
         fadeIn: Duration,
         fadeOutFrom: Duration = at,
         fadeInFrom: Duration = Duration.ZERO): Boolean? = null
+}
+
+/**
+ * The next track, opened ahead of time in a spare player: silent until it is promoted, then it is
+ * the player that is heard. See [CrossfadeSupport.prepareIncoming].
+ */
+interface CrossfadeIncoming {
+    /** True once the stream is open and playing, so a fade can start on it. */
+    suspend fun isReady(): Boolean
+
+    /** True when it ended or failed before it could be used. */
+    suspend fun isFinished(): Boolean
+
+    /** Parks it until the fade starts, so its position does not run away. */
+    suspend fun pause()
+
+    suspend fun position(): Duration
+
+    /** Gives it up (never after promotion). */
+    fun release()
 }
 
 /** A throwaway player that plays the end of a track while the main player fades the next one in. */

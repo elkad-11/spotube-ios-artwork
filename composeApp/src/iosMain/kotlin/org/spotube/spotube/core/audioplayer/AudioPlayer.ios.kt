@@ -37,6 +37,7 @@ import org.spotube.spotube.core.audioplayer.crossfade.CrossfadeSupport
 import org.spotube.spotube.core.audioplayer.output.AudioOutputControl
 import org.spotube.spotube.core.audioplayer.output.IosAudioOutputs
 import org.spotube.spotube.core.audioplayer.crossfade.libVlcVolumeFor
+import org.spotube.spotube.core.audioplayer.crossfade.CrossfadeIncoming
 import org.spotube.spotube.core.audioplayer.crossfade.CrossfadeTailPlayer
 import org.spotube.spotube.core.audioplayer.equalizer.EqualizerCurve
 import org.spotube.spotube.modules.settings.SettingsRepository
@@ -58,7 +59,25 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     private val engineFactory: NativePlayerEngineFactory = checkNotNull(NativePlayerRegistry.factory) {
         "NativePlayerRegistry.factory must be set from Swift before the first AudioPlayer is created"
     }
-    private val engine: NativePlayerEngine = engineFactory.create()
+    /**
+     * One VLC engine with its own position clock. A crossfade keeps two: the next track is opened in
+     * the idle one ahead of time, and at the crossing the player swaps to it while the engine that
+     * played the outgoing track is faded out by `CrossfadeService`.
+     */
+    private inner class EngineSlot {
+        val engine: NativePlayerEngine = engineFactory.create()
+        val clock = EngineClock()
+        var state: NativePlayerState = NativePlayerState.IDLE
+        var released = false
+    }
+
+    private var activeSlot = EngineSlot()
+
+    /** The engine that is heard right now: everything below drives this one. */
+    private val engine: NativePlayerEngine get() = activeSlot.engine
+
+    /** The next track, open and silent in the idle engine, while a crossfade waits for its moment. */
+    private var preparedIncoming: PreparedIncoming? = null
 
     /** The volume the user chose (0..1); the engine gets this times [fadeGain]. */
     private var userVolume = 1f
@@ -72,7 +91,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     private var appliedEqualizer: EqualizerCurve? = null
 
     /** Last engine time report and when it came, to tell the position between reports. */
-    private val positionClock = EngineClock()
+    private val positionClock: EngineClock get() = activeSlot.clock
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lock = Mutex()
     private val mediaSession = IosMediaSession()
@@ -116,9 +135,13 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     actual override val completionFlow: Flow<Unit> = _completion.asSharedFlow()
     actual override val errorFlow: Flow<Throwable> = _error.asSharedFlow()
 
-    private val engineListener = object : NativePlayerListener {
+    /**
+     * Events of one engine. Only the active engine's reach the player's flows: the other one is
+     * either still being prepared or already fading out, and has its own listener.
+     */
+    private fun engineListenerFor(slot: EngineSlot) = object : NativePlayerListener {
         override fun onState(state: NativePlayerState) {
-            if (disposed) return
+            if (disposed || slot !== activeSlot) return
             positionClock.running = state == NativePlayerState.PLAYING
             when (state) {
                 NativePlayerState.IDLE -> _playerState.tryEmit(PlayerState.IDLE)
@@ -145,7 +168,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
 
         override fun onTime(positionMs: Long) {
-            if (disposed || positionMs < 0) return
+            if (disposed || slot !== activeSlot || positionMs < 0) return
             positionClock.report(positionMs)
             _position.tryEmit(positionMs.milliseconds)
             mediaSession.update(
@@ -156,19 +179,19 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
 
         override fun onDuration(durationMs: Long) {
-            if (disposed || durationMs <= 0) return
+            if (disposed || slot !== activeSlot || durationMs <= 0) return
             _duration.tryEmit(durationMs.milliseconds)
         }
 
         override fun onError(message: String) {
-            if (disposed) return
+            if (disposed || slot !== activeSlot) return
             _playerState.tryEmit(PlayerState.IDLE)
             _error.tryEmit(IllegalStateException("VLC playback error: $message"))
         }
     }
 
     init {
-        engine.setListener(engineListener)
+        activeSlot.engine.setListener(engineListenerFor(activeSlot))
         mediaSession.configure(
             onPlay = { scope.launch { play() } },
             onPause = { scope.launch { pause() } },
@@ -254,6 +277,8 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         lock.withLock {
             if (disposed) return
             engine.stop()
+            preparedIncoming?.release()
+            preparedIncoming = null
             mediaSession.deactivate()
             mediaSession.update(
                 _currentMediaItem.value,
@@ -339,6 +364,8 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             _playlist.tryEmit(currentPlaylist.toList())
 
             engine.stop()
+            preparedIncoming?.release()
+            preparedIncoming = null
             engineHasMedia = false
             pendingStartMs = 0L
             _position.tryEmit(Duration.ZERO)
@@ -536,6 +563,200 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         override suspend fun newTailPlayer(): CrossfadeTailPlayer = lock.withLock {
             EngineTailPlayer(appliedEqualizer, _playbackSpeed.value, trackGain)
         }
+
+        override val canPrepareIncoming: Boolean = true
+
+        override suspend fun prepareIncoming(item: MediaItem, index: Int, start: Duration): CrossfadeIncoming? =
+            lock.withLock {
+                if (disposed) return@withLock null
+                preparedIncoming?.release()
+                val prepared = PreparedIncoming(
+                    slot = EngineSlot(),
+                    item = item,
+                    index = index,
+                    start = start,
+                    trackGain = trackGainSource?.gainFor(item.url) ?: 1f,
+                    speed = _playbackSpeed.value)
+                preparedIncoming = prepared
+                prepared.open()
+                prepared
+            }
+
+        override suspend fun promote(incoming: CrossfadeIncoming): CrossfadeTailPlayer? = lock.withLock {
+            val prepared = incoming as? PreparedIncoming ?: return@withLock null
+            if (disposed || preparedIncoming !== prepared || prepared.slot.released) return@withLock null
+            // The engine that has the outgoing track keeps playing it: no seek, no second copy.
+            val outgoing = ActiveEngineTail(activeSlot, trackGain)
+            activeSlot = prepared.slot
+            preparedIncoming = null
+            prepared.slot.engine.setListener(engineListenerFor(prepared.slot))
+            currentIndex = if (currentPlaylist.isEmpty()) -1 else prepared.index.coerceIn(0, currentPlaylist.lastIndex)
+            _currentMediaItem.tryEmit(prepared.item)
+            trackGain = prepared.trackGain
+            fadeGain = 0f
+            prepared.slot.clock.running = false
+            prepared.slot.clock.report(prepared.start.inWholeMilliseconds)
+            _position.tryEmit(prepared.start)
+            _duration.tryEmit(prepared.item.duration)
+            _bufferingPosition.tryEmit(Duration.ZERO)
+            engineHasMedia = true
+            prepared.slot.engine.setVolume(engineVolume())
+            prepared.slot.engine.play()
+            mediaSession.update(
+                prepared.item,
+                prepared.start.inWholeMilliseconds / 1000.0,
+                prepared.item.duration.inWholeMilliseconds / 1000.0,
+                true)
+            outgoing
+        }
+    }
+
+    /** Tears down an engine that is no longer heard. */
+    private fun destroySlot(slot: EngineSlot) {
+        if (slot.released) return
+        slot.released = true
+        slot.engine.setListener(null)
+        slot.engine.destroy()
+    }
+
+    /**
+     * The next track in the idle engine: opened, playing silent, then parked at its start until the
+     * fade begins. Everything it reports goes to its own slot, never to the player's flows.
+     */
+    private inner class PreparedIncoming(
+        val slot: EngineSlot,
+        val item: MediaItem,
+        val index: Int,
+        val start: Duration,
+        val trackGain: Float,
+        private val speed: Float) : CrossfadeIncoming {
+        @Volatile
+        private var ready = false
+
+        @Volatile
+        private var failed = false
+
+        @Volatile
+        private var released = false
+
+        init {
+            slot.engine.setListener(object : NativePlayerListener {
+                override fun onState(state: NativePlayerState) {
+                    slot.state = state
+                    slot.clock.running = state == NativePlayerState.PLAYING
+                    when (state) {
+                        NativePlayerState.PLAYING -> ready = true
+                        NativePlayerState.ENDED -> failed = true
+                        else -> Unit
+                    }
+                }
+
+                override fun onTime(positionMs: Long) {
+                    if (positionMs >= 0) slot.clock.report(positionMs)
+                }
+
+                override fun onDuration(durationMs: Long) = Unit
+
+                override fun onError(message: String) {
+                    failed = true
+                }
+            })
+        }
+
+        fun open() {
+            slot.engine.setVolume(0f)
+            slot.engine.setRate(speed)
+            appliedEqualizer?.let { curve ->
+                slot.engine.setEqualizer(
+                    enabled = true,
+                    preampDb = curve.libVlcPreampDb,
+                    bandGainsDb = curve.bandGainsDb.toFloatArray())
+            }
+            val bookmark = folderBookmarkFor(item.url)
+            slot.engine.load(
+                item.url, autoPlay = true, startPositionMs = start.inWholeMilliseconds,
+                folderBookmark = bookmark?.first, relativePath = bookmark?.second)
+        }
+
+        override suspend fun isReady(): Boolean = ready && !failed && !released
+
+        override suspend fun isFinished(): Boolean = failed || released
+
+        override suspend fun pause() {
+            if (released) return
+            slot.engine.pause()
+        }
+
+        override suspend fun position(): Duration = (slot.clock.now(speed) ?: 0L).milliseconds
+
+        override fun release() {
+            if (released) return
+            released = true
+            destroySlot(slot)
+        }
+    }
+
+    /**
+     * The engine that played the outgoing track, handed to `CrossfadeService` so it can fade it out
+     * while the promoted engine plays the next one. Nothing is loaded or seeked here.
+     */
+    private inner class ActiveEngineTail(
+        private val slot: EngineSlot,
+        private val trackGain: Float) : CrossfadeTailPlayer {
+        @Volatile
+        private var released = false
+
+        @Volatile
+        private var failed = false
+
+        init {
+            slot.engine.setListener(object : NativePlayerListener {
+                override fun onState(state: NativePlayerState) {
+                    slot.state = state
+                    slot.clock.running = state == NativePlayerState.PLAYING
+                }
+
+                override fun onTime(positionMs: Long) {
+                    if (positionMs >= 0) slot.clock.report(positionMs)
+                }
+
+                override fun onDuration(durationMs: Long) = Unit
+
+                override fun onError(message: String) {
+                    failed = true
+                }
+            })
+        }
+
+        override suspend fun start(item: MediaItem, start: Duration) = Unit
+
+        override suspend fun pause() {
+            if (!released) slot.engine.pause()
+        }
+
+        override suspend fun resume() {
+            if (!released) slot.engine.play()
+        }
+
+        override suspend fun seekTo(position: Duration) {
+            if (!released) slot.engine.seekTo(position.inWholeMilliseconds)
+        }
+
+        override suspend fun position(): Duration = (slot.clock.now(_playbackSpeed.value) ?: 0L).milliseconds
+
+        override suspend fun isPlaying(): Boolean = !released && slot.state == NativePlayerState.PLAYING
+
+        override suspend fun isFinished(): Boolean = released || failed || slot.state == NativePlayerState.ENDED
+
+        override suspend fun setGain(gain: Float) {
+            if (!released) slot.engine.setVolume(userVolume * libVlcVolumeFor(gain, trackGain))
+        }
+
+        override fun release() {
+            if (released) return
+            released = true
+            destroySlot(slot)
+        }
     }
 
     /** A second VLC engine for the end of a crossfaded track; see `CrossfadeService`. */
@@ -631,8 +852,10 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     actual override fun dispose() {
         if (disposed) return
         disposed = true
-        engine.setListener(null)
-        engine.destroy()
+        activeSlot.engine.setListener(null)
+        activeSlot.engine.destroy()
+        preparedIncoming?.release()
+        preparedIncoming = null
         mediaSession.deactivate()
         mediaSession.clear()
         scope.cancel()
