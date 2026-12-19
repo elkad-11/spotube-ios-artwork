@@ -599,7 +599,12 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
 
         override suspend fun seekTo(position: Duration) {
             if (released) return
-            clock.report(position.inWholeMilliseconds)
+            // Only ask the engine: the position must keep coming from VLC's own time reports. Reporting
+            // the target here made the tail claim it had reached a point the engine never went to (a
+            // stream it cannot seek, or a seek it drops), so the hand-over crossed two engines playing
+            // different moments of the same track: an audible stumble at the end of the outgoing one.
+            // CrossfadeService already polls position() and gives up on the fade when the tail never
+            // arrives, which is the safe outcome.
             tail.seekTo(position.inWholeMilliseconds)
         }
 
